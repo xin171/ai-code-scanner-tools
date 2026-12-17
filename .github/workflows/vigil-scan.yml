@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       repo:
-        description: '目标仓库地址'
+        description: '目标仓库，格式：owner/repo（不要https链接！例如 xin171/book-to-skill）'
         required: true
       ref:
         description: '分支/tag/commit，留空默认 main'
