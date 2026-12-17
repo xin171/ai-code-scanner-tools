@@ -7,8 +7,9 @@ on:
         description: '目标仓库地址'
         required: true
       ref:
-        description: '分支/tag/commit'
-        required: true
+        description: '分支/tag/commit，留空默认 main'
+        required: false
+        default: 'main'
 
 permissions:
   contents: read
