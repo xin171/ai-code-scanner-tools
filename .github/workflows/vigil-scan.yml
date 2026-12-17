@@ -37,8 +37,9 @@ jobs:
           fetch-depth: 1
           # token: ${{ secrets.TARGET_REPO_TOKEN }}
 
-      - name: 安装 Vigil
-        run: pip install vigil-ai-cli
+     - name: 安装 Vigil（锁定兼容的click版本）
+  run: |
+    pip install "click<8.0" vigil-ai-cli
 
       - name: 运行 Vigil 扫描（依赖幻觉 + 模式检测）
         run: |
