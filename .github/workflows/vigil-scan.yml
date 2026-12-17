@@ -1,10 +1,9 @@
 name: Vigil 专项扫描
-
 on:
   workflow_dispatch:
     inputs:
       repo:
-        description: '目标仓库，格式：owner/repo（不要https链接！例如 xin171/book-to-skill）'
+        description: '目标仓库地址，支持 https 链接或者 owner/repo'
         required: true
       ref:
         description: '分支/tag/commit，留空默认 main'
@@ -19,14 +18,23 @@ jobs:
   vigil:
     runs-on: ubuntu-latest
     steps:
+      - name: 解析仓库地址（兼容 https 链接 / owner/repo）
+        id: parse-repo
+        run: |
+          RAW_REPO="${{ github.event.inputs.repo }}"
+          REPO=$(echo "$RAW_REPO" | sed -E 's#^https://github.com/##; s#\.git$##')
+          echo "repo=$REPO" >> $GITHUB_OUTPUT
+          echo "ref=${{ github.event.inputs.ref }}" >> $GITHUB_OUTPUT
+          echo "解析完成：$REPO @ ${{ github.event.inputs.ref }}"
+
       - name: 检出目标仓库（只读副本）
-        uses: actions/checkout@v6
+        uses: actions/checkout@v4
+        timeout-minutes: 3
         with:
-          repository: ${{ github.event.inputs.repo }}
-          ref: ${{ github.event.inputs.ref }}
+          repository: ${{ steps.parse-repo.outputs.repo }}
+          ref: ${{ steps.parse-repo.outputs.ref }}
           path: ./target-repo
-          fetch-depth: 1   # 重点修改：0 → 1，浅克隆，大幅提速
-          # 私有目标仓库需传入 PAT:
+          fetch-depth: 1
           # token: ${{ secrets.TARGET_REPO_TOKEN }}
 
       - name: 安装 Vigil
@@ -43,15 +51,16 @@ jobs:
 
       - name: 上传 SARIF 到 Security 标签页
         uses: github/codeql-action/upload-sarif@v4
-        if: always()
+        if: success()
         with:
           sarif_file: vigil.sarif
 
       - name: 保存报告 Artifact
         uses: actions/upload-artifact@v6
-        if: always()
+        if: success()
         with:
           name: vigil-report-${{ github.run_id }}
           path: vigil.sarif
           retention-days: 14
           if-no-files-found: error
+
