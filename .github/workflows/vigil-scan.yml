@@ -1,0 +1,56 @@
+name: Vigil 专项扫描
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: '目标仓库地址'
+        required: true
+      ref:
+        description: '分支/tag/commit'
+        required: true
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  vigil:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出目标仓库（只读副本）
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ github.event.inputs.repo }}
+          ref: ${{ github.event.inputs.ref }}
+          path: ./target-repo
+          fetch-depth: 0
+          # 私有目标仓库需传入 PAT:
+          # token: ${{ secrets.TARGET_REPO_TOKEN }}
+
+      - name: 安装 Vigil
+        run: pip install vigil-ai-cli
+
+      - name: 运行 Vigil 扫描（依赖幻觉 + 模式检测）
+        run: |
+          cd target-repo
+          vigil scan . --format sarif --output ../vigil.sarif
+          cd ..
+
+      - name: 调试：列出文件，确认报告生成
+        run: ls -la
+
+      - name: 上传 SARIF 到 Security 标签页
+        uses: github/codeql-action/upload-sarif@v4
+        if: always()
+        with:
+          sarif_file: vigil.sarif
+
+      - name: 保存报告 Artifact
+        uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: vigil-report-${{ github.run_id }}
+          path: vigil.sarif
+          retention-days: 14
+          if-no-files-found: error
