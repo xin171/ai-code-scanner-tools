@@ -12,3 +12,7 @@
 - 扫描器互相独立：`vigil-scan.yml`、`trivy-scan.yml`
 
 ## 📂 目录结构
+  ai-code-scanner-tools/
+└── .github/
+└── workflows/
+├── vigil-scan.yml   # Vigil AI 幻觉扫描
