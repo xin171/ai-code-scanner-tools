@@ -1,0 +1,101 @@
+name: 容器镜像扫描+导出tar上传Release（超大镜像保护）
+on:
+  workflow_dispatch:
+    inputs:
+      image_ref:
+        description: '镜像地址，nginx:1.21'
+        required: true
+      severity:
+        description: '漏洞等级'
+        required: true
+        default: 'CRITICAL,HIGH,MEDIUM'
+
+permissions:
+  contents: write
+  security-events: write
+
+jobs:
+  scan-image:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出调度仓库
+        uses: actions/checkout@v4
+
+      - name: 拉取镜像并导出 image.tar
+        run: |
+          docker pull ${{ github.event.inputs.image_ref }}
+          docker save ${{ github.event.inputs.image_ref }} -o image.tar
+
+      - name: 判断tar文件大小，设置上传标记
+        id: check_tar_size
+        run: |
+          # 单位字节，1GB = 1073741824
+          MAX_SIZE=$((1 * 1024 * 1024 * 1024))
+          FILE_SIZE=$(stat -c %s image.tar)
+          echo "image.tar size: $FILE_SIZE bytes"
+          if [ "$FILE_SIZE" -le "$MAX_SIZE" ]; then
+            echo "UPLOAD_TO_RELEASE=true" >> $GITHUB_OUTPUT
+            echo "文件小于等于1GB，允许上传Release"
+          else
+            echo "UPLOAD_TO_RELEASE=false" >> $GITHUB_OUTPUT
+            echo "⚠️ 文件超过1GB，跳过Release上传，仅保留扫描报告"
+          fi
+
+      - name: Trivy 镜像扫描
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          input: image.tar
+          format: sarif
+          output: trivy-image-result.sarif
+          severity: ${{ github.event.inputs.severity }}
+          scanners: 'vuln,secret,config'
+
+      - name: 清洗SARIF（备份原版，删除fixes）
+        run: |
+          cp trivy-image-result.sarif trivy-image-result-original.sarif
+          jq 'del(.runs[].results[].fixes)' trivy-image-result.sarif > trivy-image-clean.sarif
+          mv trivy-image-clean.sarif trivy-image-result.sarif
+
+      - name: 上传SARIF Security面板
+        uses: github/codeql-action/upload-sarif@v4
+        if: always() && hashFiles('trivy-image-result.sarif') != ''
+        with:
+          sarif_file: trivy-image-result.sarif
+
+      - name: 保存报告Artifact（只有sarif，7天过期）
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scan-report-${{ github.run_id }}
+          path: |
+            trivy-image-result.sarif
+            trivy-image-result-original.sarif
+          retention-days: 7
+
+      - name: 把image.tar上传到临时Release
+        uses: softprops/action-gh-release@v2
+        if: ${{ steps.check_tar_size.outputs.UPLOAD_TO_RELEASE == 'true' }}
+        with:
+          tag_name: scan-tmp-${{ github.run_id }}
+          name: 临时镜像包 run-${{ github.run_id }}
+          body: |
+            镜像：${{ github.event.inputs.image_ref }}
+            扫描报告在上方Artifact
+          files: image.tar
+          prerelease: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 自动清理旧临时Release（保留最近3个）
+        if: always()
+        run: |
+          gh release list --json tagName,publishedAt --jq '.[] | select(.tagName | startswith("scan-tmp-")) | .tagName' \
+            | head -n -3 \
+            | while read tag; do
+                echo "正在删除旧临时release: $tag"
+                gh release delete "$tag" -y
+                git push origin --delete "$tag"
+              done
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
