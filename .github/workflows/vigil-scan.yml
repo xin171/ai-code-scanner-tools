@@ -1,93 +1,63 @@
-name: Vigil 专项扫描
-
+name: 外部仓库安全扫描
 on:
   workflow_dispatch:
     inputs:
-      repo:
-        description: '目标仓库地址，支持 https 链接或者 owner/repo'
+      repo_url:
+        description: '目标仓库地址（https://github.com/xxx/xxx.git 或者 owner/repo）'
         required: true
-      ref:
-        description: '分支/tag/commit，必填，查看仓库真实分支，常见 master'
-        required: true
+      subdirectory:
+        description: '子目录（留空扫描根目录）'
+        required: false
+        default: ''
 
 permissions:
   contents: read
   security-events: write
 
 jobs:
-  vigil:
+  scan:
     runs-on: ubuntu-latest
-    env:
-      VENV_DIR: ${{ github.workspace }}/.venv
     steps:
-      - name: 解析仓库地址（兼容 https 链接 / owner/repo）
-        id: parse-repo
-        run: |
-          RAW_REPO="${{ github.event.inputs.repo }}"
-          REPO=$(echo "$RAW_REPO" | sed -E 's#^https://github\.com/##; s#\.git$##')
-          REF="${{ github.event.inputs.ref }}"
-          echo "repo=$REPO" >> "$GITHUB_OUTPUT"
-          echo "ref=$REF" >> "$GITHUB_OUTPUT"
-          echo "解析完成：$REPO @ $REF"
+      - name: 检出调度仓库（读取配置）
+        uses: actions/checkout@v4
 
-      - name: git 克隆目标仓库
-        run: |
-          mkdir -p target-repo
-          cd target-repo
-          git clone --depth 1 --branch "${{ steps.parse-repo.outputs.ref }}" \
-            "https://github.com/${{ steps.parse-repo.outputs.repo }}.git" .
-          echo "克隆完成，当前提交：$(git rev-parse --short HEAD)"
-          # 私有仓库替换URL：
-          # "https://${{ secrets.TARGET_REPO_TOKEN }}@github.com/${{ steps.parse-repo.outputs.repo }}.git"
+      - name: 检出目标仓库
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.inputs.repo_url }}
+          path: target-repo
+          fetch-depth: 0
+          # 私有目标仓库放开下面这行，填入你的 PAT secret
+          # token: ${{ secrets.TARGET_REPO_PAT }}
 
-      - name: 创建虚拟环境、安装 vigil-ai-cli 1.0.0
-        run: |
-          set -e
-          python3 -m venv "$VENV_DIR"
-          source "$VENV_DIR/bin/activate"
-          python -m pip install --upgrade pip
-          pip install "vigil-ai-cli>=1.0.0"
-          echo "已安装版本："
-          pip list | grep -iE "click|vigil" || true
-          cat << EOF >> "$GITHUB_ENV"
-          PATH=${VENV_DIR}/bin:${PATH}
-          EOF
+      - name: Trivy 安全扫描 vuln+secret+config
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scanners: 'vuln,secret,config'
+          format: 'sarif'
+          output: 'trivy-result.sarif'
+          severity: 'CRITICAL,HIGH'
+          dir: target-repo${{ github.event.inputs.subdirectory }}
 
-      - name: 验证 Vigil
+      - name: 清洗 SARIF（备份原始文件 + 删除非法fixes节点，适配upload-sarif@v4）
         run: |
-          which vigil
-          vigil --version
-
-      - name: 运行 Vigil 扫描（检出漏洞不阻断流水线，继续上传报告）
-        run: |
-          cd target-repo
-          set +e
-          vigil scan . -f sarif -o ../vigil.sarif
-          SCAN_RET=$?
-          set -e
-          echo "Vigil exit code = $SCAN_RET"
-          if [ $SCAN_RET -eq 1 ]; then
-            echo "⚠️ 扫描发现高于阈值的安全风险，报告已生成"
-          elif [ $SCAN_RET -eq 2 ]; then
-            echo "❌ 扫描工具执行异常"
-            exit 2
-          else
-            echo "✅ 扫描完成，无高于阈值的风险"
-          fi
-          cd ..
-          ls -lh vigil.sarif
+          cp trivy-result.sarif trivy-result-original.sarif
+          jq 'del(.runs[].results[].fixes)' trivy-result.sarif > trivy-clean.sarif
+          mv trivy-clean.sarif trivy-result.sarif
 
       - name: 上传 SARIF 到 Security 标签页
         uses: github/codeql-action/upload-sarif@v4
-        if: always()
+        if: always() && hashFiles('trivy-result.sarif') != ''
         with:
-          sarif_file: vigil.sarif
+          sarif_file: trivy-result.sarif
 
-      - name: 保存报告 Artifact
-        uses: actions/upload-artifact@v6
+      - name: 保存报告为 Artifact（清洗版 + 原始版一起打包）
+        uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: vigil-report-${{ github.run_id }}
-          path: vigil.sarif
+          name: security-report-${{ github.run_id }}
+          path: |
+            trivy-result.sarif
+            trivy-result-original.sarif
           retention-days: 14
-          if-no-files-found: error
