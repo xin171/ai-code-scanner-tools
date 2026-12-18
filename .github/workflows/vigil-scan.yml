@@ -1,4 +1,4 @@
-name: 外部仓库安全扫描
+name: Trivy 安全扫描
 on:
   workflow_dispatch:
     inputs:
