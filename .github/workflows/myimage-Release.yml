@@ -1,4 +1,4 @@
-name: 容器镜像扫描+导出tar上传Gitee Release（大小保护+自动清理）
+name: 容器镜像扫描+导出tar上传Gitee Release（大小保护+自动清理，master分支）
 on:
   workflow_dispatch:
     inputs:
@@ -51,7 +51,7 @@ jobs:
           severity: ${{ github.event.inputs.severity }}
           scanners: 'vuln,secret,config'
 
-      - name: 清洗SARIF（备份原版，删除fixes消除弃用告警）
+      - name: 清洗SARIF（备份原版，消除弃用告警）
         run: |
           cp trivy-image-result.sarif trivy-image-result-original.sarif
           jq 'del(.runs[].results[].suppressions, .runs[].tool.driver.rules[]?.properties?.tags)' trivy-image-result.sarif > trivy-image-clean.sarif
@@ -82,11 +82,12 @@ jobs:
           TOKEN="${{ secrets.GITEE_TOKEN }}"
           IMG_REF="${{ github.event.inputs.image_ref }}"
 
-          # 1. 创建Release
+          # 1. 创建Release，target_commitish设置为master（适配你的仓库）
           CREATE_BODY='{
             "tag_name": "'$TAG'",
             "name": "临时镜像包 run-${{ github.run_id }}",
             "body": "镜像：'$IMG_REF'",
+            "target_commitish": "master",
             "prerelease": true
           }'
           CREATE_RES=$(curl -s -X POST "https://gitee.com/api/v5/repos/$OWNER/$REPO/releases" \
@@ -136,5 +137,3 @@ jobs:
               curl -s -X DELETE "https://gitee.com/api/v5/repos/$OWNER/$REPO/releases/$rid" \
                 -H "Authorization: token $TOKEN"
             done
-        env:
-          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
