@@ -6,9 +6,8 @@ on:
         description: '目标仓库地址，支持 https 链接或者 owner/repo'
         required: true
       ref:
-        description: '分支/tag/commit，留空默认 main'
-        required: false
-        default: 'main'
+        description: '分支/tag/commit，必填，查看仓库真实分支，常见 master'
+        required: true
 
 permissions:
   contents: read
@@ -17,37 +16,56 @@ permissions:
 jobs:
   vigil:
     runs-on: ubuntu-latest
+    env:
+      # 统一虚拟环境目录，供各步骤复用
+      VENV_DIR: ${{ github.workspace }}/.venv
     steps:
       - name: 解析仓库地址（兼容 https 链接 / owner/repo）
         id: parse-repo
         run: |
           RAW_REPO="${{ github.event.inputs.repo }}"
-          REPO=$(echo "$RAW_REPO" | sed -E 's#^https://github.com/##; s#\.git$##')
-          echo "repo=$REPO" >> $GITHUB_OUTPUT
-          echo "ref=${{ github.event.inputs.ref }}" >> $GITHUB_OUTPUT
-          echo "解析完成：$REPO @ ${{ github.event.inputs.ref }}"
+          REPO=$(echo "$RAW_REPO" | sed -E 's#^https://github\.com/##; s#\.git$##')
+          REF="${{ github.event.inputs.ref }}"
+          echo "repo=$REPO" >> "$GITHUB_OUTPUT"
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "解析完成：$REPO @ $REF"
 
-      - name: 检出目标仓库（只读副本）
-        uses: actions/checkout@v4
-        timeout-minutes: 3
-        with:
-          repository: ${{ steps.parse-repo.outputs.repo }}
-          ref: ${{ steps.parse-repo.outputs.ref }}
-          path: ./target-repo
-          fetch-depth: 1
-          # token: ${{ secrets.TARGET_REPO_TOKEN }}
-      - name: 安装 Vigil（锁定兼容的click版本）
+      - name: git 克隆目标仓库
         run: |
+          mkdir -p target-repo
+          cd target-repo
+          git clone --depth 1 --branch "${{ steps.parse-repo.outputs.ref }}" \
+            "https://github.com/${{ steps.parse-repo.outputs.repo }}.git" .
+          echo "克隆完成，当前提交：$(git rev-parse --short HEAD)"
+          # 私有仓库改用：
+          # "https://${{ secrets.TARGET_REPO_TOKEN }}@github.com/${{ steps.parse-repo.outputs.repo }}.git"
+
+      - name: 创建虚拟环境并安装 Vigil（隔离系统 Python 包冲突）
+        run: |
+          set -e
+          python3 -m venv "$VENV_DIR"
+          source "$VENV_DIR/bin/activate"
+          python -m pip install --upgrade pip
+          # 关键：锁定 click<8.0，规避 nargs=-1 + default 的 TypeError
           pip install "click<8.0" vigil-ai-cli
-          
+          echo "已装版本："
+          pip list | grep -iE "click|vigil" || true
+          # 把 venv 的 bin 目录写入后续所有步骤的 PATH
+          echo "$VENV_DIR/bin" >> "$GITHUB_ENV"
+
+      - name: 验证 Vigil 可用（打印版本与帮助）
+        run: |
+          which vigil
+          vigil --version || true
+          vigil scan --help || true
+
       - name: 运行 Vigil 扫描（依赖幻觉 + 模式检测）
         run: |
           cd target-repo
-          vigil scan . --format sarif --output ../vigil.sarif
+          vigil scan . -f sarif -o ../vigil.sarif
           cd ..
-
-      - name: 调试：列出文件，确认报告生成
-        run: ls -la
+          echo "生成文件："
+          ls -lh vigil.sarif
 
       - name: 上传 SARIF 到 Security 标签页
         uses: github/codeql-action/upload-sarif@v4
