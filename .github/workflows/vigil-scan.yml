@@ -40,18 +40,19 @@ jobs:
           # 私有仓库替换URL：
           # "https://${{ secrets.TARGET_REPO_TOKEN }}@github.com/${{ steps.parse-repo.outputs.repo }}.git"
 
-      - name: 创建虚拟环境、安装【已经修复click bug的vigil】
+      - name: 创建虚拟环境、安装 vigil-ai-cli 1.0.0（已修复click bug）
         run: |
           set -e
           python3 -m venv "$VENV_DIR"
           source "$VENV_DIR/bin/activate"
           python -m pip install --upgrade pip
-          # 重点：直接安装新版vigil，不再锁click<8.0！
-          # 0.6.0及以上已经修复 nargs=-1 + default 的语法问题
-          pip install "vigil-ai-cli>=0.7.0"
+          pip install "vigil-ai-cli>=1.0.0"
           echo "已安装版本："
           pip list | grep -iE "click|vigil" || true
-          echo "$VENV_DIR/bin" >> "$GITHUB_ENV"
+          # ====== 修复点：改用EOF写入PATH，解决env格式报错 ======
+          cat << EOF >> "$GITHUB_ENV"
+          PATH=${VENV_DIR}/bin:${PATH}
+          EOF
 
       - name: 验证 Vigil
         run: |
