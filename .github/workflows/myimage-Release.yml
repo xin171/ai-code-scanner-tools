@@ -1,9 +1,9 @@
-name: 容器镜像扫描+导出tar上传Release（超大镜像保护）
+name: 容器镜像扫描+导出tar上传Gitee Release（大小保护+自动清理）
 on:
   workflow_dispatch:
     inputs:
       image_ref:
-        description: '镜像地址，nginx:1.21'
+        description: '镜像地址，例如 nginx:1.24-alpine'
         required: true
       severity:
         description: '漏洞等级'
@@ -11,14 +11,14 @@ on:
         default: 'CRITICAL,HIGH,MEDIUM'
 
 permissions:
-  contents: write
+  contents: read
   security-events: write
 
 jobs:
   scan-image:
     runs-on: ubuntu-latest
     steps:
-      - name: 检出调度仓库
+      - name: 检出仓库
         uses: actions/checkout@v4
 
       - name: 拉取镜像并导出 image.tar
@@ -29,16 +29,16 @@ jobs:
       - name: 判断tar文件大小，设置上传标记
         id: check_tar_size
         run: |
-          # 单位字节，1GB = 1073741824
+          # 阈值：1GB = 1073741824 字节，想改成500MB就换成 536870912
           MAX_SIZE=$((1 * 1024 * 1024 * 1024))
           FILE_SIZE=$(stat -c %s image.tar)
           echo "image.tar size: $FILE_SIZE bytes"
           if [ "$FILE_SIZE" -le "$MAX_SIZE" ]; then
-            echo "UPLOAD_TO_RELEASE=true" >> $GITHUB_OUTPUT
-            echo "文件小于等于1GB，允许上传Release"
+            echo "UPLOAD_TO_GITEE=true" >> $GITHUB_OUTPUT
+            echo "✅ 文件≤1GB，准备上传Gitee Release"
           else
-            echo "UPLOAD_TO_RELEASE=false" >> $GITHUB_OUTPUT
-            echo "⚠️ 文件超过1GB，跳过Release上传，仅保留扫描报告"
+            echo "UPLOAD_TO_GITEE=false" >> $GITHUB_OUTPUT
+            echo "⚠️ 文件超过1GB，跳过Gitee上传，仅执行扫描"
           fi
 
       - name: Trivy 镜像扫描
@@ -51,19 +51,19 @@ jobs:
           severity: ${{ github.event.inputs.severity }}
           scanners: 'vuln,secret,config'
 
-      - name: 清洗SARIF（备份原版，删除fixes）
+      - name: 清洗SARIF（备份原版，删除fixes消除弃用告警）
         run: |
           cp trivy-image-result.sarif trivy-image-result-original.sarif
-          jq 'del(.runs[].results[].fixes)' trivy-image-result.sarif > trivy-image-clean.sarif
+          jq 'del(.runs[].results[].suppressions, .runs[].tool.driver.rules[]?.properties?.tags)' trivy-image-result.sarif > trivy-image-clean.sarif
           mv trivy-image-clean.sarif trivy-image-result.sarif
 
-      - name: 上传SARIF Security面板
+      - name: 上传SARIF到GitHub Security面板
         uses: github/codeql-action/upload-sarif@v4
         if: always() && hashFiles('trivy-image-result.sarif') != ''
         with:
           sarif_file: trivy-image-result.sarif
 
-      - name: 保存报告Artifact（只有sarif，7天过期）
+      - name: 保存报告Artifact（仅sarif，7天自动过期）
         uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -73,29 +73,68 @@ jobs:
             trivy-image-result-original.sarif
           retention-days: 7
 
-      - name: 把image.tar上传到临时Release
-        uses: softprops/action-gh-release@v2
-        if: ${{ steps.check_tar_size.outputs.UPLOAD_TO_RELEASE == 'true' }}
-        with:
-          tag_name: scan-tmp-${{ github.run_id }}
-          name: 临时镜像包 run-${{ github.run_id }}
-          body: |
-            镜像：${{ github.event.inputs.image_ref }}
-            扫描报告在上方Artifact
-          files: image.tar
-          prerelease: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: 创建Gitee Release并上传image.tar
+        if: ${{ steps.check_tar_size.outputs.UPLOAD_TO_GITEE == 'true' }}
+        run: |
+          TAG="scan-tmp-${{ github.run_id }}"
+          OWNER="${{ secrets.GITEE_OWNER }}"
+          REPO="${{ secrets.GITEE_REPO }}"
+          TOKEN="${{ secrets.GITEE_TOKEN }}"
+          IMG_REF="${{ github.event.inputs.image_ref }}"
 
-      - name: 自动清理旧临时Release（保留最近3个）
+          # 1. 创建Release
+          CREATE_BODY='{
+            "tag_name": "'$TAG'",
+            "name": "临时镜像包 run-${{ github.run_id }}",
+            "body": "镜像：'$IMG_REF'",
+            "prerelease": true
+          }'
+          CREATE_RES=$(curl -s -X POST "https://gitee.com/api/v5/repos/$OWNER/$REPO/releases" \
+            -H "Content-Type: application/json" \
+            -H "Authorization: token $TOKEN" \
+            -d "$CREATE_BODY")
+          echo "创建Release返回: $CREATE_RES"
+
+          # 获取release id
+          REL_ID=$(echo $CREATE_RES | jq -r '.id')
+          if [ "$REL_ID" = "null" ] || [ -z "$REL_ID" ]; then
+            echo "❌ 创建Gitee Release失败"
+            exit 1
+          fi
+
+          # 2. 上传附件 image.tar
+          UPLOAD_RES=$(curl -s -X POST "https://gitee.com/api/v5/repos/$OWNER/$REPO/releases/$REL_ID/attachments" \
+            -F "file=@image.tar" \
+            -H "Authorization: token $TOKEN")
+          echo "附件上传返回: $UPLOAD_RES"
+
+          # 输出下载链接
+          echo "====================================="
+          echo "✅ Gitee下载页面：https://gitee.com/$OWNER/$REPO/releases/$TAG"
+          echo "====================================="
+
+      - name: 自动清理Gitee旧临时Release（保留最新3个）
         if: always()
         run: |
-          gh release list --json tagName,publishedAt --jq '.[] | select(.tagName | startswith("scan-tmp-")) | .tagName' \
-            | head -n -3 \
-            | while read tag; do
-                echo "正在删除旧临时release: $tag"
-                gh release delete "$tag" -y
-                git push origin --delete "$tag"
-              done
+          OWNER="${{ secrets.GITEE_OWNER }}"
+          REPO="${{ secrets.GITEE_REPO }}"
+          TOKEN="${{ secrets.GITEE_TOKEN }}"
+          PAGE=1
+          ALL_RELEASES=""
+          while true; do
+            RES=$(curl -s "https://gitee.com/api/v5/repos/$OWNER/$REPO/releases?page=$PAGE&per_page=100" \
+              -H "Authorization: token $TOKEN")
+            COUNT=$(echo "$RES" | jq 'length')
+            if [ "$COUNT" -eq 0 ]; then break; fi
+            ALL_RELEASES+=$RES
+            PAGE=$((PAGE+1))
+          done
+          # 筛选 scan-tmp- 开头，按发布时间升序，保留最新3个
+          echo "$ALL_RELEASES" | jq -r 'sort_by(.created_at) | .[] | select(.tag_name | startswith("scan-tmp-")) | .id,.tag_name' \
+            | xargs -n2 | head -n -3 | while read rid tag; do
+              echo "🗑️ 删除旧Gitee Release: $tag (id:$rid)"
+              curl -s -X DELETE "https://gitee.com/api/v5/repos/$OWNER/$REPO/releases/$rid" \
+                -H "Authorization: token $TOKEN"
+            done
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
